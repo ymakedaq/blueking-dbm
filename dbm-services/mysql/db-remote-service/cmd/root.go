@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"dbm-services/common/go-pubpkg/apm/metric"
 	"dbm-services/common/go-pubpkg/apm/trace"
@@ -57,6 +58,8 @@ var rootCmd = &cobra.Command{
 
 		service.RegisterRouter(r)
 		pprof.Register(r)
+		logRegisteredRoutes(r)
+		installNoRouteLogger(r)
 
 		if config.RuntimeConfig.TLS {
 			slog.Info("run in tls mode")
@@ -89,6 +92,57 @@ var rootCmd = &cobra.Command{
 			}
 		}
 	},
+}
+
+// logRegisteredRoutes 启动时打印版本和全部路由，确认应答进程是否带上 mysql-dts rpc。
+func logRegisteredRoutes(r *gin.Engine) {
+	routes := r.Routes()
+	parts := make([]string, 0, len(routes))
+	hasMysqlDtsRPC := false
+	for _, rt := range routes {
+		parts = append(parts, rt.Method+" "+rt.Path)
+		if rt.Method == http.MethodPost && rt.Path == "/v2/mysql-dts/rpc" {
+			hasMysqlDtsRPC = true
+		}
+	}
+	exe, exeErr := os.Executable()
+	slog.Info("db-remote-service routes registered",
+		slog.String("version", version),
+		slog.String("git_hash", gitHash),
+		slog.String("build_at", buildStamp),
+		slog.String("executable", exe),
+		slog.String("executable_error", errString(exeErr)),
+		slog.Int("port", config.RuntimeConfig.Port),
+		slog.Bool("tls", config.RuntimeConfig.TLS),
+		slog.Int("route_count", len(routes)),
+		slog.Bool("mysql_dts_rpc", hasMysqlDtsRPC),
+		slog.String("routes", strings.Join(parts, ", ")),
+	)
+}
+
+// installNoRouteLogger 未命中路由时记下请求路径和本进程版本，响应正文保持 Gin 默认 404。
+func installNoRouteLogger(r *gin.Engine) {
+	r.NoRoute(func(c *gin.Context) {
+		req := c.Request
+		slog.Warn("route not found",
+			slog.String("method", req.Method),
+			slog.String("path", req.URL.Path),
+			slog.String("raw_path", req.URL.RawPath),
+			slog.String("request_uri", req.RequestURI),
+			slog.String("host", req.Host),
+			slog.String("remote_addr", req.RemoteAddr),
+			slog.String("version", version),
+			slog.String("git_hash", gitHash),
+		)
+		c.String(http.StatusNotFound, "404 page not found")
+	})
+}
+
+func errString(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
 }
 
 // Execute adds all child commands to the root command and sets flags appropriately.
