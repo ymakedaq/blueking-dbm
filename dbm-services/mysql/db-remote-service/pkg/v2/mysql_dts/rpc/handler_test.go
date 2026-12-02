@@ -221,7 +221,7 @@ func TestForwardDoesNotFollowRedirect(t *testing.T) {
 	}))
 	defer dts.Close()
 
-	_, err := forwardToDTSMaster(context.Background(), mustURL(t, dts.URL+"/api/v1/sources"), http.MethodGet, nil)
+	_, err := forwardToDTSMaster(context.Background(), mustURL(t, dts.URL+"/api/v1/sources"), http.MethodGet, nil, "")
 	if err == nil {
 		t.Fatal("redirect response must not be treated as success")
 	}
@@ -262,7 +262,7 @@ func TestForwardResponseHandling(t *testing.T) {
 			}))
 			defer srv.Close()
 
-			_, err := forwardToDTSMaster(context.Background(), mustURL(t, srv.URL+"/api/v1/x"), http.MethodPost, map[string]any{"a": 1})
+			_, err := forwardToDTSMaster(context.Background(), mustURL(t, srv.URL+"/api/v1/x"), http.MethodPost, map[string]any{"a": 1}, "")
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tc.wantErr)
 			}
@@ -298,7 +298,7 @@ func TestForwardSendsParams(t *testing.T) {
 	}
 	u.Host = base.Host
 
-	if _, err := forwardToDTSMaster(context.Background(), u, http.MethodGet, map[string]any{"with_status": true}); err != nil {
+	if _, err := forwardToDTSMaster(context.Background(), u, http.MethodGet, map[string]any{"with_status": true}, ""); err != nil {
 		t.Fatal(err)
 	}
 	if gotMethod != http.MethodGet || gotQuery != "with_status=true" || gotPath != "/api/v1/sources/a%2Fb" {

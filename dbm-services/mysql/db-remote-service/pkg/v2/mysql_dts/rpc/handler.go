@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -38,6 +39,8 @@ const (
 	maxLogMethodRunes = 16
 	maxLogURLRunes    = 512
 	maxLogAddrRunes   = 128
+	// maxLogBodyRunes 转发日志里参数和上游响应的最大字符数
+	maxLogBodyRunes = 1024
 )
 
 // forwardSem 限制 DTS RPC 并发, 防止慢请求耗尽 DRS 内存与连接
@@ -82,6 +85,15 @@ func Handler(c *gin.Context) {
 
 	var req DTSRPCRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
+		slog.Warn("v2 mysql-dts rpc bind failed",
+			slog.String("request_id", rid),
+			slog.String("remote_addr", c.Request.RemoteAddr),
+			slog.String("client_ip", c.ClientIP()),
+			slog.String("host", c.Request.Host),
+			slog.String("path", c.Request.URL.Path),
+			slog.Int64("content_length", c.Request.ContentLength),
+			slog.String("error", err.Error()),
+		)
 		c.JSON(http.StatusBadRequest, gin.H{
 			"code": 1,
 			"msg":  fmt.Sprintf("invalid request: %s", err),
@@ -100,7 +112,15 @@ func Handler(c *gin.Context) {
 
 	slog.Info("v2 mysql-dts rpc request",
 		slog.String("request_id", rid),
+		slog.String("remote_addr", c.Request.RemoteAddr),
+		slog.String("client_ip", c.ClientIP()),
+		slog.String("host", c.Request.Host),
+		slog.String("path", c.Request.URL.Path),
+		slog.Int64("content_length", c.Request.ContentLength),
+		slog.Int("param_count", len(req.Params)),
+		slog.String("param_keys", strings.Join(paramKeys(req.Params), ",")),
 		logMethod, logURL, logAddr,
+		slog.String("params", truncateRunes(redactedParamsJSON(req.Params), maxLogBodyRunes)),
 	)
 
 	target, method, err := buildTarget(req.DTSMasterAddr, req.Method, req.URL)
@@ -134,14 +154,23 @@ func Handler(c *gin.Context) {
 	}
 	defer release()
 
+	slog.Info("v2 mysql-dts rpc forward",
+		slog.String("request_id", rid),
+		slog.String("upstream", target.String()),
+		slog.String("upstream_method", method),
+		slog.Int("inflight", len(forwardSem)),
+	)
+
 	start := time.Now()
 
-	data, err := forwardToDTSMaster(c.Request.Context(), target, method, req.Params)
+	data, err := forwardToDTSMaster(c.Request.Context(), target, method, req.Params, rid)
 	elapsed := time.Since(start)
 
 	if err != nil {
 		slog.Error("v2 mysql-dts rpc forward failed",
 			slog.String("request_id", rid),
+			slog.String("upstream", target.String()),
+			slog.String("upstream_method", method),
 			slog.Duration("elapsed", elapsed),
 			slog.String("error", err.Error()),
 		)
@@ -155,6 +184,8 @@ func Handler(c *gin.Context) {
 
 	slog.Info("v2 mysql-dts rpc finished",
 		slog.String("request_id", rid),
+		slog.String("upstream", target.String()),
+		slog.String("upstream_method", method),
 		slog.Duration("elapsed", elapsed),
 	)
 
@@ -269,7 +300,7 @@ func validateAPIPath(p string) (*url.URL, error) {
 }
 
 // forwardToDTSMaster 将请求转发到真实的 DTS Master
-func forwardToDTSMaster(ctx context.Context, u *url.URL, method string, params map[string]any) (any, error) {
+func forwardToDTSMaster(ctx context.Context, u *url.URL, method string, params map[string]any, rid string) (any, error) {
 	var (
 		req *http.Request
 		err error
@@ -301,19 +332,58 @@ func forwardToDTSMaster(ctx context.Context, u *url.URL, method string, params m
 		return nil, fmt.Errorf("create request failed: %w", err)
 	}
 
+	slog.Info("v2 mysql-dts rpc upstream request",
+		slog.String("request_id", rid),
+		slog.String("method", method),
+		slog.String("url", upstreamURLForLog(req.URL)),
+		slog.Int64("content_length", req.ContentLength),
+	)
+
+	upstreamStart := time.Now()
 	resp, err := httpClient.Do(req)
+	upstreamElapsed := time.Since(upstreamStart)
 	if err != nil {
+		slog.Error("v2 mysql-dts rpc upstream do failed",
+			slog.String("request_id", rid),
+			slog.String("method", method),
+			slog.String("url", upstreamURLForLog(req.URL)),
+			slog.Duration("elapsed", upstreamElapsed),
+			slog.String("error", err.Error()),
+		)
 		return nil, fmt.Errorf("request to dts master failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBodyBytes+1))
 	if err != nil {
+		slog.Error("v2 mysql-dts rpc upstream read failed",
+			slog.String("request_id", rid),
+			slog.String("url", upstreamURLForLog(req.URL)),
+			slog.Int("status", resp.StatusCode),
+			slog.String("error", err.Error()),
+		)
 		return nil, fmt.Errorf("read response body failed: %w", err)
 	}
 	if len(respBody) > maxRespBodyBytes {
+		slog.Error("v2 mysql-dts rpc upstream response too large",
+			slog.String("request_id", rid),
+			slog.String("url", upstreamURLForLog(req.URL)),
+			slog.Int("status", resp.StatusCode),
+			slog.Int("body_bytes", len(respBody)),
+		)
 		return nil, errors.New("dts master response too large")
 	}
+
+	slog.Info("v2 mysql-dts rpc upstream response",
+		slog.String("request_id", rid),
+		slog.String("method", method),
+		slog.String("url", upstreamURLForLog(req.URL)),
+		slog.Int("status", resp.StatusCode),
+		slog.String("content_type", resp.Header.Get("Content-Type")),
+		slog.Int("body_bytes", len(respBody)),
+		slog.Duration("elapsed", upstreamElapsed),
+		slog.String("body", truncateRunes(redactBodyForLog(respBody), maxLogBodyRunes)),
+	)
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, fmt.Errorf("dts master returned status %d%s", resp.StatusCode, formatDTSError(respBody))
@@ -369,4 +439,79 @@ func truncateRunes(s string, n int) string {
 		return s
 	}
 	return string([]rune(s)[:n])
+}
+
+func paramKeys(params map[string]any) []string {
+	keys := make([]string, 0, len(params))
+	for k := range params {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func upstreamURLForLog(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	clone := *u
+	clone.RawQuery = ""
+	clone.User = nil
+	clone.Fragment = ""
+	return clone.String()
+}
+
+func redactedParamsJSON(params map[string]any) string {
+	if len(params) == 0 {
+		return "{}"
+	}
+	body, err := json.Marshal(redactForLog(params))
+	if err != nil {
+		return fmt.Sprintf("marshal params for log failed: %s", err)
+	}
+	return string(body)
+}
+
+func redactBodyForLog(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+	var parsed any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return string(body)
+	}
+	redacted, err := json.Marshal(redactForLog(parsed))
+	if err != nil {
+		return string(body)
+	}
+	return string(redacted)
+}
+
+func redactForLog(v any) any {
+	switch value := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(value))
+		for k, item := range value {
+			if isSensitiveKey(k) {
+				out[k] = "***"
+				continue
+			}
+			out[k] = redactForLog(item)
+		}
+		return out
+	case []any:
+		out := make([]any, len(value))
+		for i, item := range value {
+			out[i] = redactForLog(item)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+func isSensitiveKey(key string) bool {
+	name := strings.ToLower(key)
+	return strings.Contains(name, "password") || strings.Contains(name, "passwd") ||
+		strings.Contains(name, "secret") || strings.Contains(name, "token")
 }
